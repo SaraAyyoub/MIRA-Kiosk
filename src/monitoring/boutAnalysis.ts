@@ -1,0 +1,159 @@
+import { EXERCISE_CODES, type ExerciseCode } from './types.ts';
+
+export const NOT_SCORED_REASONS = [
+  'too_short',
+  'too_long',
+  'not_visible',
+  'two_people',
+  'different_exercise',
+  'unavailable',
+] as const;
+export type NotScoredReason = (typeof NOT_SCORED_REASONS)[number];
+
+export const CHECK_RESULTS = ['match', 'different_exercise', 'uncertain', 'unavailable'] as const;
+export type CheckResult = (typeof CHECK_RESULTS)[number];
+
+export interface ExerciseCheck {
+  result: CheckResult;
+  detected: ExerciseCode | null;
+  confidence: number | null;
+  expectedConfidence?: number | null;
+  margin?: number | null;
+}
+
+export type BoutResult = { check: ExerciseCheck } & (
+  | { scored: true; model: 'kimore' | 'mira15'; po: number | null; cf: number | null; ts: number; spread: number | null; lowConfidence: boolean; modelSha256: string; scoredExercise: ExerciseCode | null }
+  | { scored: false; reason: NotScoredReason }
+);
+
+const NO_CHECK: ExerciseCheck = { result: 'unavailable', detected: null, confidence: null };
+const UNAVAILABLE: BoutResult = { check: NO_CHECK, scored: false, reason: 'unavailable' };
+const HEALTH_TIMEOUT_MS = 3000;
+const ANALYSIS_TIMEOUT_MS = 90000;
+const BUSY_RETRY_MS = 1500;
+
+const isNum = (v: unknown, min: number, max: number): v is number =>
+  typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
+const isCode = (v: unknown): v is ExerciseCode => (EXERCISE_CODES as readonly unknown[]).includes(v);
+
+export function parseCheck(value: unknown): ExerciseCheck {
+  if (typeof value !== 'object' || value === null) return NO_CHECK;
+  const r = value as Record<string, unknown>;
+  if (!(CHECK_RESULTS as readonly unknown[]).includes(r.result) || r.result === 'unavailable') return NO_CHECK;
+  if (!isCode(r.detected) || !isNum(r.confidence, 0, 1)) return NO_CHECK;
+  const check: ExerciseCheck = { result: r.result as CheckResult, detected: r.detected, confidence: r.confidence };
+  if (isNum(r.expectedConfidence, 0, 1)) check.expectedConfidence = r.expectedConfidence;
+  if (isNum(r.margin, 0, 1)) check.margin = r.margin;
+  return check;
+}
+
+export function parseBoutResult(value: unknown): BoutResult {
+  if (typeof value !== 'object' || value === null) return UNAVAILABLE;
+  const r = value as Record<string, unknown>;
+  const check = parseCheck(r.check);
+  if (r.scored === true) {
+    const parts = isNum(r.po, 0, 15) && isNum(r.cf, 0, 35);
+    const optional = (v: unknown, max: number) => v === null || v === undefined || isNum(v, 0, max);
+    const mira15 = (r.model === 'mira15' || (r.po === null && r.cf === null)) && optional(r.po, 15) && optional(r.cf, 35) && isNum(r.ts, 0, 50);
+    const scoredExercise = isCode(r.scoredExercise) ? r.scoredExercise : null;
+    const ok = (mira15 || (parts && r.model !== 'mira15'))
+      && typeof r.modelSha256 === 'string' && /^[0-9a-f]{64}$/.test(r.modelSha256)
+      && (check.result !== 'different_exercise' || (scoredExercise !== null && scoredExercise === check.detected));
+    if (!ok) return UNAVAILABLE;
+    const spread = isNum(r.spread, 0, 50) ? r.spread : null;
+    const lowConfidence = r.lowConfidence === true;
+    const modelSha256 = r.modelSha256 as string;
+    if (mira15) return { check, scored: true, model: 'mira15', po: (r.po as number | null) ?? null, cf: (r.cf as number | null) ?? null, ts: r.ts as number, spread, lowConfidence, modelSha256, scoredExercise };
+    const po = r.po as number;
+    const cf = r.cf as number;
+    return { check, scored: true, model: 'kimore', po, cf, ts: Math.round((po + cf) * 10) / 10, spread, lowConfidence, modelSha256, scoredExercise };
+  }
+  if (r.scored === false && (NOT_SCORED_REASONS as readonly unknown[]).includes(r.reason)) {
+    const reason = r.reason as NotScoredReason;
+    if ((reason === 'different_exercise') !== (check.result === 'different_exercise')) return UNAVAILABLE;
+    return { check, scored: false, reason };
+  }
+  return UNAVAILABLE;
+}
+
+export function toServiceSeconds(kioskMs: number, offsetSeconds: number): string {
+  return Math.max(0, kioskMs / 1000 + offsetSeconds).toFixed(3);
+}
+
+async function getJson(fetchImpl: typeof fetch, url: string, timeoutMs: number): Promise<{ status: number; body: unknown }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(url, {
+      method: 'GET',
+      headers: { 'X-MIRA-Agent': '1' },
+      credentials: 'omit',
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer',
+      signal: controller.signal,
+    });
+    let body: unknown = null;
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
+    return { status: response.status, body };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function ask(
+  kind: 'bout' | 'check',
+  baseUrl: string,
+  exercise: { code: string },
+  startMs: number,
+  endMs: number,
+  fetchImpl: typeof fetch,
+  now: () => number,
+): Promise<unknown> {
+  const { code } = exercise;
+  if (!isCode(code) || !(endMs > startMs)) return null;
+  const base = baseUrl.replace(/\/+$/, '');
+  try {
+    const askedAt = now();
+    const health = await getJson(fetchImpl, `${base}/v1/health`, HEALTH_TIMEOUT_MS);
+    const frameTime = (health.body as Record<string, unknown> | null)?.frameTime;
+    if (health.status !== 200 || typeof frameTime !== 'number' || !Number.isFinite(frameTime)) return null;
+    const offset = frameTime - askedAt / 1000;
+    const url = `${base}/v1/${kind}/${code}/${toServiceSeconds(startMs, offset)}/${toServiceSeconds(endMs, offset)}`;
+    let result = await getJson(fetchImpl, url, ANALYSIS_TIMEOUT_MS);
+    if (result.status === 429) {
+      await wait(BUSY_RETRY_MS);
+      result = await getJson(fetchImpl, url, ANALYSIS_TIMEOUT_MS);
+    }
+    return result.status === 200 ? result.body : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function analyzeBout(
+  baseUrl: string,
+  exercise: { code: string },
+  startMs: number,
+  endMs: number,
+  fetchImpl: typeof fetch = (...args) => fetch(...args),
+  now: () => number = () => Date.now(),
+): Promise<BoutResult> {
+  return parseBoutResult(await ask('bout', baseUrl, exercise, startMs, endMs, fetchImpl, now));
+}
+
+export async function checkExercise(
+  baseUrl: string,
+  exercise: { code: string },
+  startMs: number,
+  endMs: number,
+  fetchImpl: typeof fetch = (...args) => fetch(...args),
+  now: () => number = () => Date.now(),
+): Promise<ExerciseCheck> {
+  return parseCheck(await ask('check', baseUrl, exercise, startMs, endMs, fetchImpl, now));
+}
